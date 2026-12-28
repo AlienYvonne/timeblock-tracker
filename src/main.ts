@@ -563,7 +563,12 @@ class TimeBlockApp {
         if (note) tooltipParts.push(`备注：${note}`);
         if (slotTrigs.length > 0) {
           tooltipParts.push(
-            `瞬发：${slotTrigs.map((ev) => this.getTriggerTypeById(ev.typeId)?.name || "事件").join("、")}`
+            `瞬发：${slotTrigs
+              .map((ev) => {
+                const name = this.getTriggerTypeById(ev.typeId)?.name || "事件";
+                return ev.note ? `${name}(${ev.note})` : name;
+              })
+              .join("、")}`
           );
         }
 
@@ -576,7 +581,7 @@ class TimeBlockApp {
           >
             ${energyIcon ? `<span class="slot-energy-mark">${energyIcon}</span>` : ""}
             ${labelText ? `<span class="slot-label-mini">${this.escapeHtml(labelText)}</span>` : ""}
-            ${trigsHtml ? `<div class="slot-triggers">${trigsHtml}</div>` : ""}
+            ${trigsHtml ? `<div class="slot-triggers" data-open-slot-triggers="${idx}" title="点击编辑或删除瞬发事件">${trigsHtml}</div>` : ""}
           </div>
         `;
       }).join("");
@@ -1043,15 +1048,30 @@ class TimeBlockApp {
                   : `<div class="item-list">
                       ${slotEvents
                         .map((ev) => {
-                          const tt = this.getTriggerTypeById(ev.typeId);
+                          const allTypes = this.data.triggerTypes.filter(
+                            (t) => !t.archived || t.id === ev.typeId
+                          );
                           const timeHint = ev.fuzzy ? "该阶段" : formatClockTime(ev.timestamp);
                           return `
-                            <div class="manage-row">
-                              <div class="manage-left">
-                                <span>${tt?.icon || "•"}</span>
-                                <span>${this.escapeHtml(tt?.name || "事件")} · ${timeHint}</span>
+                            <div class="trigger-edit-card">
+                              <div class="trigger-edit-top">
+                                <select class="trigger-type-select" data-edit-event-type="${ev.id}" aria-label="切换瞬发事件类型">
+                                  ${allTypes
+                                    .map(
+                                      (t) =>
+                                        `<option value="${t.id}" ${t.id === ev.typeId ? "selected" : ""}>${t.icon} ${this.escapeHtml(t.name)}（${timeHint}）</option>`
+                                    )
+                                    .join("")}
+                                </select>
+                                <button class="btn-danger" data-delete-event="${ev.id}">删除</button>
                               </div>
-                              <button class="btn-danger" data-delete-event="${ev.id}">移除</button>
+                              <input
+                                type="text"
+                                class="trigger-note-input"
+                                data-edit-event-note="${ev.id}"
+                                placeholder="补充该瞬发事件的备注（可选，输入自动保存）"
+                                value="${this.escapeAttr(ev.note || "")}"
+                              />
                             </div>
                           `;
                         })
@@ -1341,6 +1361,19 @@ class TimeBlockApp {
       });
     });
 
+    // Click directly on trigger badges on a painted block to edit/delete them
+    this.root.querySelectorAll<HTMLElement>("[data-open-slot-triggers]").forEach((el) => {
+      el.addEventListener("pointerdown", (e) => {
+        if (this.selectedTriggerId) return;
+        e.stopPropagation();
+        const idx = Number(el.dataset.openSlotTriggers);
+        if (Number.isInteger(idx)) {
+          this.modal = { type: "slot", dateKey: this.currentDateKey, slotIndex: idx };
+          this.render();
+        }
+      });
+    });
+
     // Timeline slot interactions
     this.root.querySelectorAll<HTMLElement>("[data-slot-index]").forEach((slotEl) => {
       const idx = Number(slotEl.dataset.slotIndex);
@@ -1484,6 +1517,13 @@ class TimeBlockApp {
           this.root.querySelector<HTMLInputElement>("#applyToSegmentInput")?.checked ?? false;
         const note = noteInput?.value.trim() || undefined;
         const now = Date.now();
+        this.root.querySelectorAll<HTMLInputElement>("[data-edit-event-note]").forEach((inp) => {
+          const ev = this.data.triggers.find((x) => x.id === inp.dataset.editEventNote);
+          if (ev) {
+            ev.note = inp.value.trim() || undefined;
+            ev.updatedAt = now;
+          }
+        });
         const start = applyToSegment ? bounds.start : slotIndex;
         const end = applyToSegment ? bounds.end : slotIndex;
         for (let i = start; i <= end; i++) {
@@ -1504,6 +1544,29 @@ class TimeBlockApp {
           const tid = btn.dataset.modalAddTrigger;
           if (!tid) return;
           this.stampTriggerOnSlot(tid, dateKey, slotIndex);
+        });
+      });
+
+      this.root.querySelectorAll<HTMLSelectElement>("[data-edit-event-type]").forEach((sel) => {
+        sel.addEventListener("change", () => {
+          const ev = this.data.triggers.find((x) => x.id === sel.dataset.editEventType);
+          if (ev && sel.value) {
+            ev.typeId = sel.value;
+            ev.updatedAt = Date.now();
+            this.commitLocalChange();
+            this.render();
+          }
+        });
+      });
+
+      this.root.querySelectorAll<HTMLInputElement>("[data-edit-event-note]").forEach((inp) => {
+        inp.addEventListener("change", () => {
+          const ev = this.data.triggers.find((x) => x.id === inp.dataset.editEventNote);
+          if (ev) {
+            ev.note = inp.value.trim() || undefined;
+            ev.updatedAt = Date.now();
+            this.commitLocalChange();
+          }
         });
       });
 
