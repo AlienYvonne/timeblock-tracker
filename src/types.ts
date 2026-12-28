@@ -51,9 +51,11 @@ export interface TriggerEvent {
 }
 
 export interface AppSettings {
-  paintMode: "drag" | "range";
+  paintMode: "select" | "drag" | "range";
   sleepStartSlot: number; // default 92 (23:00)
   sleepEndSlot: number;   // default 28 (07:00)
+  /** Saved paint note per color block ID */
+  brushNotes?: Record<string, string>;
 }
 
 export interface AppData {
