@@ -63,6 +63,9 @@ class TimeBlockApp {
   private analyticsMode: "block" | "group" = "block";
 
   private selectedBrush: string | "eraser" | "inspect";
+  private selectedTriggerId: string | null = null;
+  private pendingPaintNote = "";
+  private lastPaintedSlot: { dateKey: string; slotIndex: number } | null = null;
   private rangeAnchorSlot: number | null = null;
   private isDraggingPaint = false;
   private paintedInDrag = new Set<number>();
@@ -143,12 +146,17 @@ class TimeBlockApp {
         const activeBlocks = this.getActiveBlocks();
         if (activeBlocks[num - 1]) {
           this.selectedBrush = activeBlocks[num - 1].id;
+          this.selectedTriggerId = null;
           this.rangeAnchorSlot = null;
           this.render();
         }
       } else if (e.key === "0" || e.key.toLowerCase() === "e") {
         this.selectedBrush = "eraser";
+        this.selectedTriggerId = null;
         this.rangeAnchorSlot = null;
+        this.render();
+      } else if (e.key === "Escape" && this.selectedTriggerId) {
+        this.selectedTriggerId = null;
         this.render();
       }
     });
@@ -279,6 +287,17 @@ class TimeBlockApp {
     day.updatedAt = now;
     if (this.selectedBrush === "eraser") {
       delete day.slotMeta[String(slotIndex)];
+    } else {
+      const trimmedNote = this.pendingPaintNote.trim();
+      if (trimmedNote) {
+        const prevMeta = day.slotMeta[String(slotIndex)];
+        day.slotMeta[String(slotIndex)] = {
+          ...prevMeta,
+          note: trimmedNote,
+          updatedAt: now
+        };
+      }
+      this.lastPaintedSlot = { dateKey, slotIndex };
     }
     if (commit) {
       this.commitLocalChange();
@@ -294,35 +313,37 @@ class TimeBlockApp {
     this.commitLocalChange();
   }
 
-  private logTriggerEvent(typeId: string): void {
+  private stampTriggerOnSlot(typeId: string, dateKey: string, slotIndex: number): void {
     const tType = this.getTriggerTypeById(typeId);
     if (!tType) return;
 
-    const now = new Date();
-    const todayKey = formatDateKey(now);
-    const isViewingToday = this.currentDateKey === todayKey;
-    const targetDateKey = this.currentDateKey;
-    const slotIndex = isViewingToday ? getSlotIndexFromDate(now) : getSlotIndexFromDate(now);
-    const ts = isViewingToday
-      ? now.getTime()
-      : new Date(
-          parseDateKey(targetDateKey).setHours(now.getHours(), now.getMinutes(), now.getSeconds())
-        ).getTime();
+    const day = this.ensureDay(dateKey);
+    const bid = day.slots[slotIndex];
+    const blk = this.getBlockById(bid);
+    if (!blk) {
+      this.showToast("请点击已涂色的色块，将瞬发事件添加到该时间段");
+      return;
+    }
+
+    const now = Date.now();
+    const slotBaseDate = parseDateKey(dateKey);
+    slotBaseDate.setHours(Math.floor(slotIndex / 4), (slotIndex % 4) * 15, 0, 0);
 
     const event: TriggerEvent = {
       id: generateId("ev"),
       typeId,
-      timestamp: ts,
-      dateKey: targetDateKey,
+      timestamp: slotBaseDate.getTime(),
+      dateKey,
       slotIndex,
-      updatedAt: Date.now()
+      fuzzy: true,
+      updatedAt: now
     };
 
     this.data.triggers.push(event);
     this.commitLocalChange();
 
     this.showToast(
-      `已记录 ${tType.icon} ${tType.name} · ${formatClockTime(ts)}`,
+      `已添加到 ${formatSlotTime(slotIndex)}–${formatSlotTime(slotIndex + 1)}「${blk.name}」· ${tType.icon} ${tType.name}`,
       "撤销",
       () => {
         event.deleted = true;
@@ -493,6 +514,10 @@ class TimeBlockApp {
     const nowHour = isToday ? now.getHours() : -1;
 
     const paintMode = this.data.settings.paintMode;
+    const selectedTrigger = this.selectedTriggerId
+      ? this.getTriggerTypeById(this.selectedTriggerId)
+      : undefined;
+    const slotModeClass = selectedTrigger ? "mode-stamp" : `mode-${paintMode}`;
 
     const rowsHtml = Array.from({ length: 24 }, (_, hour) => {
       const slotsHtml = Array.from({ length: 4 }, (_, q) => {
@@ -500,18 +525,29 @@ class TimeBlockApp {
         const bid = day.slots[idx];
         const blk = this.getBlockById(bid);
         const prevBid = idx > 0 ? day.slots[idx - 1] : null;
-        const showLabel = blk && prevBid !== bid;
         const meta = day.slotMeta[String(idx)];
+        const prevMeta = idx > 0 ? day.slotMeta[String(idx - 1)] : undefined;
+        const note = meta?.note?.trim() || "";
+        const prevNote = prevMeta?.note?.trim() || "";
+        const isBlockStart = Boolean(blk && prevBid !== bid);
+        const isNoteStart = Boolean(blk && note && (prevBid !== bid || prevNote !== note));
         const energyIcon =
           meta?.energy === "high" ? "⚡" : meta?.energy === "low" ? "🪫" : "";
         const slotTrigs = eventsBySlot.get(idx) || [];
-        const dotsHtml = slotTrigs
-          .slice(0, 4)
+        const trigsHtml = slotTrigs
+          .slice(0, 3)
           .map((ev) => {
             const tt = this.getTriggerTypeById(ev.typeId);
-            return `<span class="slot-trigger-dot" style="background:${tt?.color || "#1f2421"}" title="${tt?.name || ""}"></span>`;
+            return `<span class="slot-trigger-icon" title="${this.escapeAttr(tt?.name || "")}">${tt?.icon || "•"}</span>`;
           })
           .join("");
+
+        let labelText = "";
+        if (isBlockStart && blk) {
+          labelText = note ? `${blk.name}·${note}` : blk.name;
+        } else if (isNoteStart) {
+          labelText = note;
+        }
 
         const classes = [
           "slot-cell",
@@ -522,16 +558,25 @@ class TimeBlockApp {
           .filter(Boolean)
           .join(" ");
 
+        const tooltipParts = [`${formatSlotTime(idx)}–${formatSlotTime(idx + 1)}`];
+        if (blk) tooltipParts.push(blk.name);
+        if (note) tooltipParts.push(`备注：${note}`);
+        if (slotTrigs.length > 0) {
+          tooltipParts.push(
+            `瞬发：${slotTrigs.map((ev) => this.getTriggerTypeById(ev.typeId)?.name || "事件").join("、")}`
+          );
+        }
+
         return `
           <div
             class="${classes}"
             data-slot-index="${idx}"
             style="${blk ? `background:${blk.color}` : ""}"
-            title="${formatSlotTime(idx)}–${formatSlotTime(idx + 1)}"
+            title="${this.escapeAttr(tooltipParts.join(" | "))}"
           >
             ${energyIcon ? `<span class="slot-energy-mark">${energyIcon}</span>` : ""}
-            ${showLabel ? `<span class="slot-label-mini">${this.escapeHtml(blk.name)}</span>` : ""}
-            ${dotsHtml ? `<div class="slot-triggers">${dotsHtml}</div>` : ""}
+            ${labelText ? `<span class="slot-label-mini">${this.escapeHtml(labelText)}</span>` : ""}
+            ${trigsHtml ? `<div class="slot-triggers">${trigsHtml}</div>` : ""}
           </div>
         `;
       }).join("");
@@ -539,7 +584,7 @@ class TimeBlockApp {
       return `
         <div class="hour-row ${hour === nowHour ? "is-current-hour" : ""}">
           <div class="hour-label">${String(hour).padStart(2, "0")}:00</div>
-          <div class="hour-slots mode-${paintMode}">${slotsHtml}</div>
+          <div class="hour-slots ${slotModeClass}">${slotsHtml}</div>
         </div>
       `;
     }).join("");
@@ -562,15 +607,20 @@ class TimeBlockApp {
 
       <section class="trigger-bar-wrap">
         <div class="section-micro">
-          <span>⚡ 瞬发事件（点击即刻打点，叠在时间轴上）</span>
+          <span>${
+            selectedTrigger
+              ? `📌 已选「${selectedTrigger.icon} ${this.escapeHtml(selectedTrigger.name)}」— 点击下方已有色块添加（再点取消）`
+              : "⚡ 瞬发事件（先点选事件，再点击已有色块添加到对应阶段）"
+          }</span>
           <span>今日 ${todayEvents.length} 次</span>
         </div>
         <div class="trigger-scroll">
           ${activeTriggers
             .map((t) => {
               const count = eventsByType.get(t.id) || 0;
+              const isSelected = this.selectedTriggerId === t.id;
               return `
-                <button class="trigger-pill" data-trigger-id="${t.id}" style="border-color:${t.color}33">
+                <button class="trigger-pill ${isSelected ? "active" : ""}" data-trigger-id="${t.id}" style="border-color:${t.color}44">
                   <span>${t.icon}</span>
                   <span>${this.escapeHtml(t.name)}</span>
                   ${count > 0 ? `<span class="count-badge">${count}</span>` : ""}
@@ -586,13 +636,15 @@ class TimeBlockApp {
         <div class="timeline-hint">
           <span>每格 15 分钟 · 已记 ${filledHours}h（留白 ${(24 - Number(filledHours)).toFixed(2).replace(/\.00$/, "")}h）</span>
           <span>${
-            this.selectedBrush === "inspect"
-              ? "点击任意格子查看打点 / 标注能量"
-              : paintMode === "range"
-                ? this.rangeAnchorSlot !== null
-                  ? `已选起点 ${formatSlotTime(this.rangeAnchorSlot)}，请点终点`
-                  : "点起点 + 点终点成段"
-                : "左侧滚屏 · 右侧涂抹"
+            selectedTrigger
+              ? `点击任意彩色格子标记 ${selectedTrigger.icon} ${this.escapeHtml(selectedTrigger.name)}`
+              : this.selectedBrush === "inspect"
+                ? "点击任意格子写备注 / 标能量 / 管事件"
+                : paintMode === "range"
+                  ? this.rangeAnchorSlot !== null
+                    ? `已选起点 ${formatSlotTime(this.rangeAnchorSlot)}，请点终点`
+                    : "点起点 + 点终点成段"
+                  : "左侧滚屏 · 右侧涂抹 · 双击写备注"
           }</span>
         </div>
         <div class="timeline-rows">${rowsHtml}</div>
@@ -602,35 +654,71 @@ class TimeBlockApp {
 
   private renderPaletteDock(): string {
     const activeBlocks = this.getActiveBlocks();
-    const currentLabel =
-      this.selectedBrush === "eraser"
+    const selectedTrigger = this.selectedTriggerId
+      ? this.getTriggerTypeById(this.selectedTriggerId)
+      : undefined;
+    const isPaintingBlock =
+      !selectedTrigger && this.selectedBrush !== "eraser" && this.selectedBrush !== "inspect";
+
+    const currentLabel = selectedTrigger
+      ? `正在贴事件：${selectedTrigger.icon} ${selectedTrigger.name}（点击色块添加）`
+      : this.selectedBrush === "eraser"
         ? "橡皮擦（清除色块）"
         : this.selectedBrush === "inspect"
-          ? "详情 / 能量标注模式"
+          ? "详情 / 备注 / 能量模式"
           : `画笔：${this.getBlockById(this.selectedBrush)?.name || ""}`;
+
+    const showQuickAnnotate =
+      this.lastPaintedSlot && this.lastPaintedSlot.dateKey === this.currentDateKey;
 
     return `
       <div class="palette-dock">
         <div class="palette-inner">
           <div class="palette-status">
             <span>${this.escapeHtml(currentLabel)}</span>
-            <span>电脑端可按 1~9 切画笔</span>
+            ${
+              selectedTrigger
+                ? `<button class="palette-quick-note-btn" data-cancel-trigger>退出事件贴标</button>`
+                : showQuickAnnotate
+                  ? `<button class="palette-quick-note-btn" data-open-last-note>✏️ 给刚涂的写备注</button>`
+                  : `<span>电脑端 1~9 切画笔</span>`
+            }
           </div>
+          ${
+            isPaintingBlock
+              ? `
+            <div class="palette-note-row">
+              <input
+                type="text"
+                id="paintNoteInput"
+                class="palette-note-input"
+                placeholder="📝 涂抹备注（可选）：写下具体在做什么，涂色时自动写入每个格子…"
+                value="${this.escapeAttr(this.pendingPaintNote)}"
+              />
+              ${
+                this.pendingPaintNote
+                  ? `<button class="btn-secondary" style="padding:5px 8px;font-size:12px" data-clear-paint-note>清空</button>`
+                  : ""
+              }
+            </div>
+          `
+              : ""
+          }
           <div class="palette-grid">
             ${activeBlocks
               .map(
                 (b) => `
-                  <button class="brush-btn ${this.selectedBrush === b.id ? "active" : ""}" data-brush="${b.id}">
+                  <button class="brush-btn ${!selectedTrigger && this.selectedBrush === b.id ? "active" : ""}" data-brush="${b.id}">
                     <span class="brush-swatch" style="background:${b.color}"></span>
                     <span>${this.escapeHtml(b.name)}</span>
                   </button>
                 `
               )
               .join("")}
-            <button class="brush-btn ${this.selectedBrush === "inspect" ? "active" : ""}" data-brush="inspect">
-              <span>🔍</span><span>详情/能量</span>
+            <button class="brush-btn ${!selectedTrigger && this.selectedBrush === "inspect" ? "active" : ""}" data-brush="inspect">
+              <span>📝</span><span>备注/详情</span>
             </button>
-            <button class="brush-btn ${this.selectedBrush === "eraser" ? "active" : ""}" data-brush="eraser">
+            <button class="brush-btn ${!selectedTrigger && this.selectedBrush === "eraser" ? "active" : ""}" data-brush="eraser">
               <span>🧹</span><span>擦除</span>
             </button>
             <button class="trigger-add-btn" data-add-block>+ 新色块</button>
@@ -889,12 +977,14 @@ class TimeBlockApp {
       const slotEvents = this.data.triggers.filter(
         (ev) => !ev.deleted && ev.dateKey === dateKey && ev.slotIndex === slotIndex
       );
+      const isMultiSlotSegment = bounds.end > bounds.start;
+      const activeTriggers = this.getActiveTriggerTypes();
 
       return `
         <div class="modal-backdrop" data-close-modal>
           <div class="modal-card" onclick="event.stopPropagation()">
             <div class="modal-title">
-              <span>${formatSlotTime(bounds.start)}–${formatSlotTime(bounds.end + 1)} ${blk ? `· ${this.escapeHtml(blk.name)}` : "· 留白"}</span>
+              <span>${formatSlotTime(slotIndex)}–${formatSlotTime(slotIndex + 1)} ${blk ? `· ${this.escapeHtml(blk.name)}` : "· 留白"}</span>
               <button class="icon-btn" data-close-modal>✕</button>
             </div>
 
@@ -902,23 +992,51 @@ class TimeBlockApp {
               blk
                 ? `
               <div class="field">
-                <label>这段时间的能量体验（可选，将应用到整个连续色块）</label>
+                <label>具体在做什么（备注）</label>
+                <input type="text" id="slotNoteInput" placeholder="例如：写原型初稿 / 陪家人散步 / 改需求" value="${this.escapeAttr(meta.note || "")}" />
+              </div>
+              <div class="field">
+                <label>能量体验（可选）</label>
                 <div class="energy-row">
                   <button class="energy-btn ${meta.energy === "high" ? "active" : ""}" data-set-energy="high">⚡ 充能</button>
                   <button class="energy-btn ${meta.energy === "neutral" ? "active" : ""}" data-set-energy="neutral">➖ 平淡</button>
                   <button class="energy-btn ${meta.energy === "low" ? "active" : ""}" data-set-energy="low">🪫 耗能</button>
                 </div>
               </div>
-              <div class="field">
-                <label>短备注（可选）</label>
-                <input type="text" id="slotNoteInput" placeholder="例如：写完原型初稿 / 会议太散" value="${this.escapeAttr(meta.note || "")}" />
-              </div>
+              ${
+                isMultiSlotSegment
+                  ? `
+                <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-muted);margin-bottom:10px">
+                  <input type="checkbox" id="applyToSegmentInput" checked />
+                  <span>同时应用到整段连续「${this.escapeHtml(blk.name)}」(${formatSlotTime(bounds.start)}–${formatSlotTime(bounds.end + 1)})</span>
+                </label>
+              `
+                  : ""
+              }
             `
-                : `<p class="manage-sub">该时段尚未涂色。可先选画笔涂色后再标注能量。</p>`
+                : `<p class="manage-sub">该时段尚未涂色。可先选画笔涂色后再写备注或添加瞬发事件。</p>`
             }
 
-            <div class="field" style="margin-top:14px">
-              <label>该 15 分钟内的瞬发事件（${formatSlotTime(slotIndex)}–${formatSlotTime(slotIndex + 1)}）</label>
+            <div class="field" style="margin-top:12px">
+              <label>该阶段的瞬发事件（${formatSlotTime(slotIndex)}–${formatSlotTime(slotIndex + 1)}）</label>
+              ${
+                blk
+                  ? `
+                <div class="trigger-scroll" style="margin-bottom:8px">
+                  ${activeTriggers
+                    .map(
+                      (t) => `
+                        <button type="button" class="trigger-pill" data-modal-add-trigger="${t.id}" style="padding:4px 9px;font-size:12px;border-color:${t.color}44">
+                          <span>+ ${t.icon}</span>
+                          <span>${this.escapeHtml(t.name)}</span>
+                        </button>
+                      `
+                    )
+                    .join("")}
+                </div>
+              `
+                  : ""
+              }
               ${
                 slotEvents.length === 0
                   ? `<div class="manage-sub">暂无瞬发记录</div>`
@@ -926,13 +1044,14 @@ class TimeBlockApp {
                       ${slotEvents
                         .map((ev) => {
                           const tt = this.getTriggerTypeById(ev.typeId);
+                          const timeHint = ev.fuzzy ? "该阶段" : formatClockTime(ev.timestamp);
                           return `
                             <div class="manage-row">
                               <div class="manage-left">
                                 <span>${tt?.icon || "•"}</span>
-                                <span>${this.escapeHtml(tt?.name || "事件")} · ${formatClockTime(ev.timestamp)}</span>
+                                <span>${this.escapeHtml(tt?.name || "事件")} · ${timeHint}</span>
                               </div>
-                              <button class="btn-danger" data-delete-event="${ev.id}">删除</button>
+                              <button class="btn-danger" data-delete-event="${ev.id}">移除</button>
                             </div>
                           `;
                         })
@@ -942,7 +1061,7 @@ class TimeBlockApp {
             </div>
 
             <div class="modal-footer">
-              ${blk ? `<button class="btn-primary" data-save-slot-meta>保存标注</button>` : ""}
+              ${blk ? `<button class="btn-primary" data-save-slot-meta>保存备注</button>` : ""}
               <button class="btn-secondary" data-close-modal>关闭</button>
             </div>
           </div>
@@ -1175,17 +1294,48 @@ class TimeBlockApp {
     this.root.querySelector("[data-prefill-sleep]")?.addEventListener("click", () => this.prefillSleep());
     this.root.querySelector("[data-fill-now]")?.addEventListener("click", () => this.fillUpToNow());
 
-    // Trigger pills
+    // Trigger pills: select/deselect trigger stamp mode
     this.root.querySelectorAll<HTMLElement>("[data-trigger-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (btn.dataset.triggerId) this.logTriggerEvent(btn.dataset.triggerId);
+        const tid = btn.dataset.triggerId;
+        if (!tid) return;
+        this.selectedTriggerId = this.selectedTriggerId === tid ? null : tid;
+        this.rangeAnchorSlot = null;
+        this.render();
       });
+    });
+
+    this.root.querySelector("[data-cancel-trigger]")?.addEventListener("click", () => {
+      this.selectedTriggerId = null;
+      this.render();
+    });
+
+    this.root.querySelector("[data-open-last-note]")?.addEventListener("click", () => {
+      if (this.lastPaintedSlot) {
+        this.modal = {
+          type: "slot",
+          dateKey: this.lastPaintedSlot.dateKey,
+          slotIndex: this.lastPaintedSlot.slotIndex
+        };
+        this.render();
+      }
+    });
+
+    const paintNoteInput = this.root.querySelector<HTMLInputElement>("#paintNoteInput");
+    paintNoteInput?.addEventListener("input", () => {
+      this.pendingPaintNote = paintNoteInput.value;
+    });
+
+    this.root.querySelector("[data-clear-paint-note]")?.addEventListener("click", () => {
+      this.pendingPaintNote = "";
+      this.render();
     });
 
     // Brush dock
     this.root.querySelectorAll<HTMLElement>("[data-brush]").forEach((btn) => {
       btn.addEventListener("click", () => {
         this.selectedBrush = btn.dataset.brush || "eraser";
+        this.selectedTriggerId = null;
         this.rangeAnchorSlot = null;
         this.render();
       });
@@ -1197,6 +1347,12 @@ class TimeBlockApp {
 
       slotEl.addEventListener("pointerdown", (e) => {
         if (e.button !== 0) return;
+
+        // If a trigger event is selected, stamp it onto the clicked painted color block
+        if (this.selectedTriggerId) {
+          this.stampTriggerOnSlot(this.selectedTriggerId, this.currentDateKey, idx);
+          return;
+        }
 
         if (this.selectedBrush === "inspect") {
           this.modal = { type: "slot", dateKey: this.currentDateKey, slotIndex: idx };
@@ -1226,6 +1382,7 @@ class TimeBlockApp {
       });
 
       slotEl.addEventListener("dblclick", () => {
+        if (this.selectedTriggerId) return;
         this.modal = { type: "slot", dateKey: this.currentDateKey, slotIndex: idx };
         this.render();
       });
@@ -1323,9 +1480,13 @@ class TimeBlockApp {
 
       this.root.querySelector("[data-save-slot-meta]")?.addEventListener("click", () => {
         const noteInput = this.root.querySelector<HTMLInputElement>("#slotNoteInput");
+        const applyToSegment =
+          this.root.querySelector<HTMLInputElement>("#applyToSegmentInput")?.checked ?? false;
         const note = noteInput?.value.trim() || undefined;
         const now = Date.now();
-        for (let i = bounds.start; i <= bounds.end; i++) {
+        const start = applyToSegment ? bounds.start : slotIndex;
+        const end = applyToSegment ? bounds.end : slotIndex;
+        for (let i = start; i <= end; i++) {
           day.slotMeta[String(i)] = {
             energy: pendingEnergy,
             note,
@@ -1335,7 +1496,15 @@ class TimeBlockApp {
         day.updatedAt = now;
         this.commitLocalChange();
         this.modal = { type: "none" };
-        this.showToast("已保存时段能量与备注");
+        this.showToast("已保存备注与标注");
+      });
+
+      this.root.querySelectorAll<HTMLElement>("[data-modal-add-trigger]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const tid = btn.dataset.modalAddTrigger;
+          if (!tid) return;
+          this.stampTriggerOnSlot(tid, dateKey, slotIndex);
+        });
       });
 
       this.root.querySelectorAll<HTMLElement>("[data-delete-event]").forEach((btn) => {
