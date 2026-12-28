@@ -233,14 +233,18 @@ button {
   border-color: var(--accent);
 }
 
-/* Trigger Bar (Instantaneous Events) */
+/* Trigger Bar (Sticky at top under topbar) */
 .trigger-bar-wrap {
-  background: var(--surface);
+  position: sticky;
+  top: 53px;
+  z-index: 25;
+  background: rgba(255, 255, 255, 0.95);
+  backdrop-filter: blur(12px);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  padding: 10px 12px;
+  padding: 9px 12px;
   margin-bottom: 12px;
-  box-shadow: var(--shadow-sm);
+  box-shadow: 0 4px 14px rgba(31, 36, 33, 0.06);
 }
 
 .section-micro {
@@ -378,7 +382,8 @@ button {
   user-select: none;
 }
 
-.hour-slots.mode-drag {
+.hour-slots.mode-drag,
+.hour-slots.mode-select {
   touch-action: none;
 }
 
@@ -406,9 +411,15 @@ button {
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
 }
 
-.slot-cell.range-anchor {
+.slot-cell.range-anchor,
+.slot-cell.slot-selected {
   outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  outline-offset: -1px;
+  box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.65);
+}
+
+.slot-cell:not(.filled).slot-selected {
+  background: #dfe7f5;
 }
 
 .slot-cell.is-now {
