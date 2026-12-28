@@ -64,11 +64,23 @@ class TimeBlockApp {
 
   private selectedBrush: string | "eraser" | "inspect";
   private selectedTriggerId: string | null = null;
-  private pendingPaintNote = "";
   private lastPaintedSlot: { dateKey: string; slotIndex: number } | null = null;
   private rangeAnchorSlot: number | null = null;
+
+  private selectedSlots = new Set<number>();
+  private isDraggingSelect = false;
+  private selectDragStart: number | null = null;
+  private selectDragMoved = false;
+
   private isDraggingPaint = false;
   private paintedInDrag = new Set<number>();
+  private dragPaintStartSlot: number | null = null;
+  private dragPaintMoved = false;
+  private dragPaintHadSameColor = false;
+  private dragPaintPendingSnapshot: AppData | null = null;
+
+  private undoStack: AppData[] = [];
+  private modalBackdropPointerDown = false;
 
   private modal: ModalState = { type: "none" };
   private toast: ToastState | null = null;
@@ -111,21 +123,80 @@ class TimeBlockApp {
 
   private bindGlobalEvents(): void {
     window.addEventListener("pointerup", () => {
+      if (this.isDraggingSelect) {
+        const startSlot = this.selectDragStart;
+        const moved = this.selectDragMoved;
+        this.isDraggingSelect = false;
+        this.selectDragStart = null;
+        this.selectDragMoved = false;
+
+        if (!moved && startSlot !== null) {
+          const day = this.ensureDay(this.currentDateKey);
+          const isPainted = Boolean(day.slots[startSlot]);
+          if (isPainted && this.selectedSlots.size <= 1 && this.selectedSlots.has(startSlot)) {
+            this.selectedSlots.clear();
+            this.modal = { type: "slot", dateKey: this.currentDateKey, slotIndex: startSlot };
+            this.render();
+            return;
+          }
+        }
+        this.render();
+        return;
+      }
+
       if (this.isDraggingPaint) {
+        const startSlot = this.dragPaintStartSlot;
+        const moved = this.dragPaintMoved;
+        const hadSameColor = this.dragPaintHadSameColor;
+        const pendingSnap = this.dragPaintPendingSnapshot;
+
         this.isDraggingPaint = false;
         this.paintedInDrag.clear();
+        this.dragPaintStartSlot = null;
+        this.dragPaintMoved = false;
+        this.dragPaintHadSameColor = false;
+        this.dragPaintPendingSnapshot = null;
+
+        if (!moved && hadSameColor && startSlot !== null) {
+          // Single-click on an already-painted slot with the same color -> open note/detail editor
+          this.modal = { type: "slot", dateKey: this.currentDateKey, slotIndex: startSlot };
+          this.render();
+          return;
+        }
+
+        if (pendingSnap) {
+          this.pushUndoSnapshot(pendingSnap);
+        }
         this.commitLocalChange();
         this.render();
       }
     });
 
     window.addEventListener("pointermove", (e) => {
+      if (this.isDraggingSelect && this.selectDragStart !== null) {
+        const el = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
+        const slotEl = el?.closest<HTMLElement>("[data-slot-index]");
+        if (!slotEl) return;
+        const idx = Number(slotEl.dataset.slotIndex);
+        if (!Number.isInteger(idx)) return;
+        if (idx !== this.selectDragStart) {
+          this.selectDragMoved = true;
+        }
+        const lo = Math.min(this.selectDragStart, idx);
+        const hi = Math.max(this.selectDragStart, idx);
+        this.selectedSlots.clear();
+        for (let i = lo; i <= hi; i++) this.selectedSlots.add(i);
+        this.syncSelectionDom();
+        return;
+      }
+
       if (!this.isDraggingPaint) return;
       const el = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
       const slotEl = el?.closest<HTMLElement>("[data-slot-index]");
       if (!slotEl) return;
       const idx = Number(slotEl.dataset.slotIndex);
       if (Number.isInteger(idx) && !this.paintedInDrag.has(idx)) {
+        this.dragPaintMoved = true;
         this.paintedInDrag.add(idx);
         this.applyBrushToSlot(this.currentDateKey, idx, false);
         this.updateSingleSlotDom(slotEl, idx);
@@ -139,27 +210,125 @@ class TimeBlockApp {
     });
 
     window.addEventListener("keydown", (e) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
+        if (this.modal.type === "none") {
+          e.preventDefault();
+          this.performUndo();
+        }
+        return;
+      }
+
       if (this.activeTab !== "today" || this.modal.type !== "none") return;
+
+      if (e.key === "Escape") {
+        if (this.selectedTriggerId || this.selectedSlots.size > 0 || this.rangeAnchorSlot !== null) {
+          this.selectedTriggerId = null;
+          this.selectedSlots.clear();
+          this.rangeAnchorSlot = null;
+          this.render();
+        }
+        return;
+      }
+
       const num = Number(e.key);
       if (num >= 1 && num <= 9) {
         const activeBlocks = this.getActiveBlocks();
         if (activeBlocks[num - 1]) {
-          this.selectedBrush = activeBlocks[num - 1].id;
-          this.selectedTriggerId = null;
-          this.rangeAnchorSlot = null;
-          this.render();
+          this.handleBrushSelection(activeBlocks[num - 1].id);
         }
       } else if (e.key === "0" || e.key.toLowerCase() === "e") {
-        this.selectedBrush = "eraser";
-        this.selectedTriggerId = null;
-        this.rangeAnchorSlot = null;
-        this.render();
-      } else if (e.key === "Escape" && this.selectedTriggerId) {
-        this.selectedTriggerId = null;
-        this.render();
+        this.handleBrushSelection("eraser");
       }
     });
+  }
+
+  private cloneAppData(src: AppData): AppData {
+    return JSON.parse(JSON.stringify(src)) as AppData;
+  }
+
+  private pushUndoSnapshot(snapshot?: AppData): void {
+    const snap = snapshot || this.cloneAppData(this.data);
+    this.undoStack.push(snap);
+    if (this.undoStack.length > 40) {
+      this.undoStack.shift();
+    }
+  }
+
+  private performUndo(): void {
+    const prev = this.undoStack.pop();
+    if (!prev) {
+      this.showToast("没有可撤销的操作");
+      return;
+    }
+    this.data = prev;
+    this.selectedSlots.clear();
+    this.rangeAnchorSlot = null;
+    this.commitLocalChange();
+    this.showToast("已撤销上一步操作");
+  }
+
+  private getBrushNote(blockId: string): string {
+    return this.data.settings.brushNotes?.[blockId] || "";
+  }
+
+  private setBrushNote(blockId: string, note: string): void {
+    if (!this.data.settings.brushNotes) {
+      this.data.settings.brushNotes = {};
+    }
+    this.data.settings.brushNotes[blockId] = note;
+    saveLocalData(this.data);
+  }
+
+  private syncSelectionDom(): void {
+    this.root.querySelectorAll<HTMLElement>("[data-slot-index]").forEach((el) => {
+      const idx = Number(el.dataset.slotIndex);
+      el.classList.toggle("slot-selected", this.selectedSlots.has(idx));
+    });
+  }
+
+  private handleBrushSelection(brush: string | "eraser" | "inspect"): void {
+    this.selectedTriggerId = null;
+    this.rangeAnchorSlot = null;
+
+    // If slots are currently selected, apply the chosen block/eraser immediately!
+    if (this.selectedSlots.size > 0 && brush !== "inspect") {
+      this.pushUndoSnapshot();
+      const prevBrush = this.selectedBrush;
+      this.selectedBrush = brush;
+      const sorted = Array.from(this.selectedSlots).sort((a, b) => a - b);
+      for (const idx of sorted) {
+        this.applyBrushToSlot(this.currentDateKey, idx, false);
+      }
+      this.selectedSlots.clear();
+      this.commitLocalChange();
+      if (brush === "eraser") {
+        this.selectedBrush = prevBrush;
+        this.showToast(`已清除 ${sorted.length * 15} 分钟色块`);
+      } else {
+        const blk = this.getBlockById(brush);
+        this.showToast(`已填充 ${sorted.length * 15} 分钟为「${blk?.name || ""}」`);
+      }
+      return;
+    }
+
+    if (this.selectedSlots.size > 0 && brush === "inspect") {
+      const first = Math.min(...Array.from(this.selectedSlots));
+      this.selectedSlots.clear();
+      this.modal = { type: "slot", dateKey: this.currentDateKey, slotIndex: first };
+      this.render();
+      return;
+    }
+
+    this.selectedBrush = brush;
+    this.render();
   }
 
   private getActiveBlocks(): ColorBlock[] {
@@ -288,7 +457,7 @@ class TimeBlockApp {
     if (this.selectedBrush === "eraser") {
       delete day.slotMeta[String(slotIndex)];
     } else {
-      const trimmedNote = this.pendingPaintNote.trim();
+      const trimmedNote = this.getBrushNote(this.selectedBrush).trim();
       if (trimmedNote) {
         const prevMeta = day.slotMeta[String(slotIndex)];
         day.slotMeta[String(slotIndex)] = {
@@ -305,6 +474,7 @@ class TimeBlockApp {
   }
 
   private applyBrushRange(dateKey: string, start: number, end: number): void {
+    this.pushUndoSnapshot();
     const lo = Math.min(start, end);
     const hi = Math.max(start, end);
     for (let i = lo; i <= hi; i++) {
@@ -325,6 +495,7 @@ class TimeBlockApp {
       return;
     }
 
+    this.pushUndoSnapshot();
     const now = Date.now();
     const slotBaseDate = parseDateKey(dateKey);
     slotBaseDate.setHours(Math.floor(slotIndex / 4), (slotIndex % 4) * 15, 0, 0);
@@ -365,6 +536,7 @@ class TimeBlockApp {
     }
 
     const day = this.ensureDay(this.currentDateKey);
+    const snap = this.cloneAppData(this.data);
     const now = Date.now();
     // Fill 00:00 - 07:00 (0..27) and 23:00 - 24:00 (92..95) only on empty slots
     let filled = 0;
@@ -383,6 +555,7 @@ class TimeBlockApp {
       }
     }
     if (filled > 0) {
+      this.pushUndoSnapshot(snap);
       day.updatedAt = now;
       this.commitLocalChange();
       this.showToast(`已为 ${filled * 15} 分钟空白时段预填「${sleepBlock.name}」`);
@@ -553,7 +726,8 @@ class TimeBlockApp {
           "slot-cell",
           blk ? "filled" : "",
           idx === nowSlot ? "is-now" : "",
-          this.rangeAnchorSlot === idx ? "range-anchor" : ""
+          this.rangeAnchorSlot === idx ? "range-anchor" : "",
+          this.selectedSlots.has(idx) ? "slot-selected" : ""
         ]
           .filter(Boolean)
           .join(" ");
@@ -603,8 +777,10 @@ class TimeBlockApp {
         </div>
 
         <div class="quick-actions">
-          <button class="chip-btn ${paintMode === "drag" ? "active" : ""}" data-paint-mode="drag" title="在右侧色块区直接滑动涂色">滑动涂色</button>
+          <button class="chip-btn ${paintMode === "select" ? "active" : ""}" data-paint-mode="select" title="先框选时间格再点底部色块填充；单击已有色块直接编辑备注">框选填充</button>
+          <button class="chip-btn ${paintMode === "drag" ? "active" : ""}" data-paint-mode="drag" title="先选画笔，在右侧色块区直接滑动涂色">滑动涂色</button>
           <button class="chip-btn ${paintMode === "range" ? "active" : ""}" data-paint-mode="range" title="点起点再点终点，适合单手防误触">两点成段</button>
+          <button class="chip-btn" data-undo-action ${this.undoStack.length === 0 ? "disabled style='opacity:0.45'" : ""} title="撤销上一步 (Ctrl+Z)">↩ 撤销</button>
           <button class="chip-btn" data-prefill-sleep>预填睡眠</button>
           <button class="chip-btn" data-fill-now>填满至今</button>
         </div>
@@ -615,7 +791,7 @@ class TimeBlockApp {
           <span>${
             selectedTrigger
               ? `📌 已选「${selectedTrigger.icon} ${this.escapeHtml(selectedTrigger.name)}」— 点击下方已有色块添加（再点取消）`
-              : "⚡ 瞬发事件（先点选事件，再点击已有色块添加到对应阶段）"
+              : "⚡ 瞬发事件（置顶常驻 · 先点选事件，再点击已有色块添加）"
           }</span>
           <span>今日 ${todayEvents.length} 次</span>
         </div>
@@ -643,13 +819,17 @@ class TimeBlockApp {
           <span>${
             selectedTrigger
               ? `点击任意彩色格子标记 ${selectedTrigger.icon} ${this.escapeHtml(selectedTrigger.name)}`
-              : this.selectedBrush === "inspect"
-                ? "点击任意格子写备注 / 标能量 / 管事件"
-                : paintMode === "range"
-                  ? this.rangeAnchorSlot !== null
-                    ? `已选起点 ${formatSlotTime(this.rangeAnchorSlot)}，请点终点`
-                    : "点起点 + 点终点成段"
-                  : "左侧滚屏 · 右侧涂抹 · 双击写备注"
+              : this.selectedSlots.size > 0
+                ? `已选 ${this.selectedSlots.size} 格（${this.selectedSlots.size * 15}分钟），点下方色块立即填充`
+                : paintMode === "select"
+                  ? "拖选空白格再选色块 · 单击已有色块编辑备注"
+                  : this.selectedBrush === "inspect"
+                    ? "点击任意格子写备注 / 标能量 / 管事件"
+                    : paintMode === "range"
+                      ? this.rangeAnchorSlot !== null
+                        ? `已选起点 ${formatSlotTime(this.rangeAnchorSlot)}，请点终点`
+                        : "点起点 + 点终点成段"
+                      : "左侧滚屏 · 右侧涂抹 · 点击同色块写备注"
           }</span>
         </div>
         <div class="timeline-rows">${rowsHtml}</div>
@@ -664,14 +844,18 @@ class TimeBlockApp {
       : undefined;
     const isPaintingBlock =
       !selectedTrigger && this.selectedBrush !== "eraser" && this.selectedBrush !== "inspect";
+    const activeBrushBlock = isPaintingBlock ? this.getBlockById(this.selectedBrush) : undefined;
+    const currentBrushNote = isPaintingBlock ? this.getBrushNote(this.selectedBrush) : "";
 
     const currentLabel = selectedTrigger
       ? `正在贴事件：${selectedTrigger.icon} ${selectedTrigger.name}（点击色块添加）`
-      : this.selectedBrush === "eraser"
-        ? "橡皮擦（清除色块）"
-        : this.selectedBrush === "inspect"
-          ? "详情 / 备注 / 能量模式"
-          : `画笔：${this.getBlockById(this.selectedBrush)?.name || ""}`;
+      : this.selectedSlots.size > 0
+        ? `已选中 ${this.selectedSlots.size} 格（${this.selectedSlots.size * 15}m）— 点下方色块立即填充`
+        : this.selectedBrush === "eraser"
+          ? "橡皮擦（清除色块）"
+          : this.selectedBrush === "inspect"
+            ? "详情 / 备注 / 能量模式"
+            : `画笔：${activeBrushBlock?.name || ""}`;
 
     const showQuickAnnotate =
       this.lastPaintedSlot && this.lastPaintedSlot.dateKey === this.currentDateKey;
@@ -684,24 +868,26 @@ class TimeBlockApp {
             ${
               selectedTrigger
                 ? `<button class="palette-quick-note-btn" data-cancel-trigger>退出事件贴标</button>`
-                : showQuickAnnotate
-                  ? `<button class="palette-quick-note-btn" data-open-last-note>✏️ 给刚涂的写备注</button>`
-                  : `<span>电脑端 1~9 切画笔</span>`
+                : this.selectedSlots.size > 0
+                  ? `<button class="palette-quick-note-btn" data-clear-selection>取消选中</button>`
+                  : showQuickAnnotate
+                    ? `<button class="palette-quick-note-btn" data-open-last-note>✏️ 给刚涂的写备注</button>`
+                    : `<span>Ctrl+Z 撤销 · 1~9 切画笔</span>`
             }
           </div>
           ${
-            isPaintingBlock
+            isPaintingBlock && activeBrushBlock
               ? `
             <div class="palette-note-row">
               <input
                 type="text"
                 id="paintNoteInput"
                 class="palette-note-input"
-                placeholder="📝 涂抹备注（可选）：写下具体在做什么，涂色时自动写入每个格子…"
-                value="${this.escapeAttr(this.pendingPaintNote)}"
+                placeholder="📝 「${this.escapeAttr(activeBrushBlock.name)}」专属备注（可选，每个画笔独立保存）…"
+                value="${this.escapeAttr(currentBrushNote)}"
               />
               ${
-                this.pendingPaintNote
+                currentBrushNote
                   ? `<button class="btn-secondary" style="padding:5px 8px;font-size:12px" data-clear-paint-note>清空</button>`
                   : ""
               }
@@ -713,7 +899,7 @@ class TimeBlockApp {
             ${activeBlocks
               .map(
                 (b) => `
-                  <button class="brush-btn ${!selectedTrigger && this.selectedBrush === b.id ? "active" : ""}" data-brush="${b.id}">
+                  <button class="brush-btn ${!selectedTrigger && this.selectedSlots.size === 0 && this.selectedBrush === b.id ? "active" : ""}" data-brush="${b.id}">
                     <span class="brush-swatch" style="background:${b.color}"></span>
                     <span>${this.escapeHtml(b.name)}</span>
                   </button>
@@ -986,8 +1172,8 @@ class TimeBlockApp {
       const activeTriggers = this.getActiveTriggerTypes();
 
       return `
-        <div class="modal-backdrop" data-close-modal>
-          <div class="modal-card" onclick="event.stopPropagation()">
+        <div class="modal-backdrop" data-modal-backdrop>
+          <div class="modal-card">
             <div class="modal-title">
               <span>${formatSlotTime(slotIndex)}–${formatSlotTime(slotIndex + 1)} ${blk ? `· ${this.escapeHtml(blk.name)}` : "· 留白"}</span>
               <button class="icon-btn" data-close-modal>✕</button>
@@ -1093,8 +1279,8 @@ class TimeBlockApp {
       const editing = this.modal.block;
       const chosenColor = editing?.color || COLOR_PALETTE[this.data.blocks.length % COLOR_PALETTE.length];
       return `
-        <div class="modal-backdrop" data-close-modal>
-          <div class="modal-card" onclick="event.stopPropagation()">
+        <div class="modal-backdrop" data-modal-backdrop>
+          <div class="modal-card">
             <div class="modal-title">
               <span>${editing ? "编辑色块" : "新增自定义色块"}</span>
               <button class="icon-btn" data-close-modal>✕</button>
@@ -1131,8 +1317,8 @@ class TimeBlockApp {
       const chosenColor = editing?.color || COLOR_PALETTE[4];
       const chosenIcon = editing?.icon || TRIGGER_ICON_PRESETS[0];
       return `
-        <div class="modal-backdrop" data-close-modal>
-          <div class="modal-card" onclick="event.stopPropagation()">
+        <div class="modal-backdrop" data-modal-backdrop>
+          <div class="modal-card">
             <div class="modal-title">
               <span>${editing ? "编辑瞬发事件" : "新增瞬发事件"}</span>
               <button class="icon-btn" data-close-modal>✕</button>
@@ -1142,14 +1328,23 @@ class TimeBlockApp {
               <input type="text" id="triggerNameInput" placeholder="如：刷手机 / 喝水 / 临时开会 / 灵感" value="${this.escapeAttr(editing?.name || "")}" />
             </div>
             <div class="field">
-              <label>图标</label>
+              <label>自定义图标 / 表情（可输入任意系统 Emoji 或 1~2 个字符）</label>
+              <input
+                type="text"
+                id="triggerIconInput"
+                maxlength="8"
+                placeholder="例如：🧋 / 🎮 / 摸 / 会（Win+. 呼出系统表情）"
+                value="${this.escapeAttr(chosenIcon)}"
+              />
+            </div>
+            <div class="field">
+              <label>常用表情快捷选</label>
               <div class="color-picker-grid" id="triggerIconGrid">
                 ${TRIGGER_ICON_PRESETS.map(
                   (ic) =>
                     `<button type="button" class="emoji-choice ${ic === chosenIcon ? "selected" : ""}" data-pick-icon="${ic}">${ic}</button>`
                 ).join("")}
               </div>
-              <input type="hidden" id="triggerIconInput" value="${chosenIcon}" />
             </div>
             <div class="field">
               <label>打点颜色</label>
@@ -1183,8 +1378,8 @@ class TimeBlockApp {
         : "尚未同步";
 
       return `
-        <div class="modal-backdrop" data-close-modal>
-          <div class="modal-card" onclick="event.stopPropagation()">
+        <div class="modal-backdrop" data-modal-backdrop>
+          <div class="modal-card">
             <div class="modal-title">
               <span>Cloudflare 云端同步</span>
               <button class="icon-btn" data-close-modal>✕</button>
@@ -1261,6 +1456,7 @@ class TimeBlockApp {
       btn.addEventListener("click", () => {
         this.currentDateKey = addDays(this.currentDateKey, Number(btn.dataset.dateDelta));
         this.rangeAnchorSlot = null;
+        this.selectedSlots.clear();
         this.render();
       });
     });
@@ -1268,6 +1464,7 @@ class TimeBlockApp {
     this.root.querySelector("[data-go-today]")?.addEventListener("click", () => {
       this.currentDateKey = formatDateKey(new Date());
       this.rangeAnchorSlot = null;
+      this.selectedSlots.clear();
       this.render();
     });
 
@@ -1304,21 +1501,53 @@ class TimeBlockApp {
     // Paint mode & quick actions
     this.root.querySelectorAll<HTMLElement>("[data-paint-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        this.data.settings.paintMode = btn.dataset.paintMode as "drag" | "range";
+        this.data.settings.paintMode = btn.dataset.paintMode as "select" | "drag" | "range";
         this.rangeAnchorSlot = null;
+        this.selectedSlots.clear();
         this.commitLocalChange();
         this.render();
       });
     });
 
+    this.root.querySelector("[data-undo-action]")?.addEventListener("click", () => this.performUndo());
     this.root.querySelector("[data-prefill-sleep]")?.addEventListener("click", () => this.prefillSleep());
     this.root.querySelector("[data-fill-now]")?.addEventListener("click", () => this.fillUpToNow());
 
-    // Trigger pills: select/deselect trigger stamp mode
+    // Trigger pills: if painted slots are selected, stamp directly onto them; otherwise toggle stamp mode
     this.root.querySelectorAll<HTMLElement>("[data-trigger-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const tid = btn.dataset.triggerId;
         if (!tid) return;
+
+        if (this.selectedSlots.size > 0) {
+          const day = this.ensureDay(this.currentDateKey);
+          const paintedSelected = Array.from(this.selectedSlots)
+            .filter((i) => Boolean(day.slots[i]))
+            .sort((a, b) => a - b);
+          if (paintedSelected.length > 0) {
+            this.pushUndoSnapshot();
+            const now = Date.now();
+            for (const slotIdx of paintedSelected) {
+              const dt = parseDateKey(this.currentDateKey);
+              dt.setHours(Math.floor(slotIdx / 4), (slotIdx % 4) * 15, 0, 0);
+              this.data.triggers.push({
+                id: generateId("ev"),
+                typeId: tid,
+                timestamp: dt.getTime(),
+                dateKey: this.currentDateKey,
+                slotIndex: slotIdx,
+                fuzzy: true,
+                updatedAt: now
+              });
+            }
+            this.selectedSlots.clear();
+            this.commitLocalChange();
+            const tt = this.getTriggerTypeById(tid);
+            this.showToast(`已给选中的 ${paintedSelected.length} 个色块添加 ${tt?.icon || ""} ${tt?.name || ""}`);
+            return;
+          }
+        }
+
         this.selectedTriggerId = this.selectedTriggerId === tid ? null : tid;
         this.rangeAnchorSlot = null;
         this.render();
@@ -1327,6 +1556,11 @@ class TimeBlockApp {
 
     this.root.querySelector("[data-cancel-trigger]")?.addEventListener("click", () => {
       this.selectedTriggerId = null;
+      this.render();
+    });
+
+    this.root.querySelector("[data-clear-selection]")?.addEventListener("click", () => {
+      this.selectedSlots.clear();
       this.render();
     });
 
@@ -1343,21 +1577,22 @@ class TimeBlockApp {
 
     const paintNoteInput = this.root.querySelector<HTMLInputElement>("#paintNoteInput");
     paintNoteInput?.addEventListener("input", () => {
-      this.pendingPaintNote = paintNoteInput.value;
+      if (this.selectedBrush !== "eraser" && this.selectedBrush !== "inspect") {
+        this.setBrushNote(this.selectedBrush, paintNoteInput.value);
+      }
     });
 
     this.root.querySelector("[data-clear-paint-note]")?.addEventListener("click", () => {
-      this.pendingPaintNote = "";
-      this.render();
+      if (this.selectedBrush !== "eraser" && this.selectedBrush !== "inspect") {
+        this.setBrushNote(this.selectedBrush, "");
+        this.render();
+      }
     });
 
     // Brush dock
     this.root.querySelectorAll<HTMLElement>("[data-brush]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        this.selectedBrush = btn.dataset.brush || "eraser";
-        this.selectedTriggerId = null;
-        this.rangeAnchorSlot = null;
-        this.render();
+        this.handleBrushSelection(btn.dataset.brush || "eraser");
       });
     });
 
@@ -1393,8 +1628,27 @@ class TimeBlockApp {
           return;
         }
 
-        if (this.data.settings.paintMode === "range") {
+        const paintMode = this.data.settings.paintMode;
+
+        if (paintMode === "select") {
+          this.isDraggingSelect = true;
+          this.selectDragStart = idx;
+          this.selectDragMoved = false;
+          this.selectedSlots.clear();
+          this.selectedSlots.add(idx);
+          this.syncSelectionDom();
+          return;
+        }
+
+        if (paintMode === "range") {
           if (this.rangeAnchorSlot === null) {
+            const day = this.ensureDay(this.currentDateKey);
+            if (this.selectedBrush !== "eraser" && day.slots[idx] === this.selectedBrush) {
+              this.modal = { type: "slot", dateKey: this.currentDateKey, slotIndex: idx };
+              this.render();
+              return;
+            }
+            this.pushUndoSnapshot();
             this.rangeAnchorSlot = idx;
             this.applyBrushToSlot(this.currentDateKey, idx, true);
             this.render();
@@ -1407,15 +1661,26 @@ class TimeBlockApp {
         }
 
         // Drag paint mode
+        const day = this.ensureDay(this.currentDateKey);
+        const alreadySameColor =
+          this.selectedBrush !== "eraser" && day.slots[idx] === this.selectedBrush;
+        this.dragPaintPendingSnapshot = this.cloneAppData(this.data);
+        this.dragPaintStartSlot = idx;
+        this.dragPaintMoved = false;
+        this.dragPaintHadSameColor = alreadySameColor;
         this.isDraggingPaint = true;
         this.paintedInDrag.clear();
         this.paintedInDrag.add(idx);
-        this.applyBrushToSlot(this.currentDateKey, idx, false);
-        this.updateSingleSlotDom(slotEl, idx);
+
+        if (!alreadySameColor) {
+          this.applyBrushToSlot(this.currentDateKey, idx, false);
+          this.updateSingleSlotDom(slotEl, idx);
+        }
       });
 
       slotEl.addEventListener("dblclick", () => {
         if (this.selectedTriggerId) return;
+        this.selectedSlots.clear();
         this.modal = { type: "slot", dateKey: this.currentDateKey, slotIndex: idx };
         this.render();
       });
@@ -1487,7 +1752,20 @@ class TimeBlockApp {
       });
     });
 
-    // Modal close & actions
+    // Modal close & safe backdrop click (prevents closing when dragging text out of modal)
+    this.root.querySelectorAll<HTMLElement>("[data-modal-backdrop]").forEach((backdrop) => {
+      backdrop.addEventListener("pointerdown", (e) => {
+        this.modalBackdropPointerDown = e.target === backdrop;
+      });
+      backdrop.addEventListener("click", (e) => {
+        if (this.modalBackdropPointerDown && e.target === backdrop) {
+          this.modal = { type: "none" };
+          this.render();
+        }
+        this.modalBackdropPointerDown = false;
+      });
+    });
+
     this.root.querySelectorAll("[data-close-modal]").forEach((el) => {
       el.addEventListener("click", () => {
         this.modal = { type: "none" };
@@ -1512,6 +1790,7 @@ class TimeBlockApp {
       });
 
       this.root.querySelector("[data-save-slot-meta]")?.addEventListener("click", () => {
+        this.pushUndoSnapshot();
         const noteInput = this.root.querySelector<HTMLInputElement>("#slotNoteInput");
         const applyToSegment =
           this.root.querySelector<HTMLInputElement>("#applyToSegmentInput")?.checked ?? false;
@@ -1574,6 +1853,7 @@ class TimeBlockApp {
         btn.addEventListener("click", () => {
           const ev = this.data.triggers.find((x) => x.id === btn.dataset.deleteEvent);
           if (ev) {
+            this.pushUndoSnapshot();
             ev.deleted = true;
             ev.updatedAt = Date.now();
             this.commitLocalChange();
@@ -1632,13 +1912,21 @@ class TimeBlockApp {
     // Trigger modal actions
     if (this.modal.type === "trigger") {
       const editing = this.modal.triggerType;
+      const iconInput = this.root.querySelector<HTMLInputElement>("#triggerIconInput");
+
       this.root.querySelectorAll<HTMLElement>("[data-pick-icon]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const icon = btn.dataset.pickIcon || "⚡";
-          const hidden = this.root.querySelector<HTMLInputElement>("#triggerIconInput");
-          if (hidden) hidden.value = icon;
+          if (iconInput) iconInput.value = icon;
           this.root.querySelectorAll("[data-pick-icon]").forEach((b) => b.classList.remove("selected"));
           btn.classList.add("selected");
+        });
+      });
+
+      iconInput?.addEventListener("input", () => {
+        const val = iconInput.value.trim();
+        this.root.querySelectorAll<HTMLElement>("[data-pick-icon]").forEach((b) => {
+          b.classList.toggle("selected", b.dataset.pickIcon === val);
         });
       });
 
@@ -1654,7 +1942,7 @@ class TimeBlockApp {
 
       this.root.querySelector("[data-save-trigger]")?.addEventListener("click", () => {
         const name = this.root.querySelector<HTMLInputElement>("#triggerNameInput")?.value.trim();
-        const icon = this.root.querySelector<HTMLInputElement>("#triggerIconInput")?.value || "⚡";
+        const icon = this.root.querySelector<HTMLInputElement>("#triggerIconInput")?.value.trim() || "⚡";
         const color = this.root.querySelector<HTMLInputElement>("#triggerColorInput")?.value || COLOR_PALETTE[4];
         const isInterruption =
           this.root.querySelector<HTMLInputElement>("#triggerInterruptInput")?.checked ?? true;
