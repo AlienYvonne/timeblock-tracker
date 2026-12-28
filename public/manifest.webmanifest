@@ -1,0 +1,17 @@
+{
+  "name": "色块时间 · TimeBlock",
+  "short_name": "色块时间",
+  "description": "15分钟色块涂抹 + 瞬发事件一键记录，跨端同步的极简时间审计工具",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#fafaf8",
+  "theme_color": "#fafaf8",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
