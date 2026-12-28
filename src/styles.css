@@ -15,7 +15,7 @@
   --radius-lg: 20px;
   --shadow-sm: 0 1px 2px rgba(31, 36, 33, 0.04);
   --shadow-md: 0 8px 24px rgba(31, 36, 33, 0.08);
-  --dock-height: 124px;
+  --dock-height: 158px;
 }
 
 * {
@@ -283,6 +283,18 @@ button {
   transform: scale(0.94);
 }
 
+.trigger-pill.active {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent) !important;
+  box-shadow: var(--shadow-sm);
+}
+
+.trigger-pill.active .count-badge {
+  background: rgba(255, 255, 255, 0.22);
+  color: #fff;
+}
+
 .trigger-pill .count-badge {
   font-size: 11px;
   padding: 1px 6px;
@@ -424,11 +436,18 @@ button {
 
 .slot-triggers {
   position: absolute;
-  right: 3px;
-  bottom: 2px;
+  right: 2px;
+  bottom: 1px;
   display: flex;
-  gap: 2px;
+  align-items: center;
+  gap: 1px;
   pointer-events: none;
+}
+
+.slot-trigger-icon {
+  font-size: 10px;
+  line-height: 1;
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.25));
 }
 
 .slot-trigger-dot {
@@ -437,6 +456,57 @@ button {
   border-radius: 50%;
   border: 1.2px solid #fff;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.slot-note-chip {
+  font-size: 10px;
+  font-weight: 400;
+  opacity: 0.92;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hour-slots.mode-stamp .slot-cell.filled {
+  cursor: copy;
+}
+
+.hour-slots.mode-stamp .slot-cell:not(.filled) {
+  opacity: 0.55;
+}
+
+/* Palette Note Row */
+.palette-note-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.palette-note-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  font-size: 12px;
+  outline: none;
+}
+
+.palette-note-input:focus {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+.palette-quick-note-btn {
+  flex-shrink: 0;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
 }
 
 /* Bottom Palette Dock */
