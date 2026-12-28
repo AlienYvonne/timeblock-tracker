@@ -441,6 +441,13 @@ button {
   display: flex;
   align-items: center;
   gap: 1px;
+  padding: 1px 3px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.16);
+  cursor: pointer;
+}
+
+.hour-slots.mode-stamp .slot-triggers {
   pointer-events: none;
 }
 
@@ -976,4 +983,43 @@ button {
   word-break: break-all;
   color: var(--text-muted);
   margin: 8px 0;
+}
+
+.trigger-edit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+}
+
+.trigger-edit-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.trigger-type-select {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 13px;
+}
+
+.trigger-note-input {
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  outline: none;
+}
+
+.trigger-note-input:focus {
+  border-color: var(--accent);
 }
