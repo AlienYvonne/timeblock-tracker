@@ -66,9 +66,10 @@ export function createDefaultAppData(): AppData {
     days: {},
     triggers: [],
     settings: {
-      paintMode: "drag",
+      paintMode: "select",
       sleepStartSlot: 92,
-      sleepEndSlot: 28
+      sleepEndSlot: 28,
+      brushNotes: {}
     }
   };
 }
