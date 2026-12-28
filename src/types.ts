@@ -43,6 +43,8 @@ export interface TriggerEvent {
   timestamp: number;
   dateKey: string;
   slotIndex: number;
+  /** True when stamped fuzzily onto a painted color block without needing an exact clock time */
+  fuzzy?: boolean;
   note?: string;
   deleted?: boolean;
   updatedAt: number;
