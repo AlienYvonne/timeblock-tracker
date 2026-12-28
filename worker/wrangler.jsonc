@@ -1,0 +1,26 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/config-schema.json",
+  "name": "timeblock-sync",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-27",
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "timeblock-sync-db",
+      "database_id": "2f7faa22-b6b9-4e84-b860-a6d64637d2af"
+    }
+  ]
+}
